@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * sync-from-upstream.js  (四源版)
- * 自动同步四类上游到本项目 data.json：
+ * sync-from-upstream.js  (五源版)
+ * 自动同步五类上游到本项目 data.json：
  *   源1：JS-banana/ai-opportunity-radar 的公开 snapshot.json（airadar.laifuyou.com 同源，字段完整）
  *   源2：LucianaiB 飞书多维表格「AI 活动推荐」(宋欣个人策展，字段较薄：标题/链接/状态/起止/备注)
  *   源3：events.waytoagi.com 社区活动 API
  *   源4：星匣 / 神游（网易大神旗下小游戏平台）官网进行中活动 API
+ *   源5：Lumi 幻光文游（橙光旗下 lumi.66rpg.com）官网赛季页与当前活动帖
  * 各源按「归一化标题 / 链接 / 包含关系」去重，冲突时优先保留字段更完整的 JS-banana。
  *
  * 流程：拉取两源 → 映射为中文 activity → 合并去重 → 安全阈值校验 →
@@ -389,6 +390,123 @@ function mapShenyouRecord(it) {
   };
 }
 
+// —— 源5：Lumi 幻光文游（橙光旗下 lumi.66rpg.com）官网赛季与当前活动 ——
+// 官网 /works 仅为作品列表，活动实际发布在 /season/s{n} 赛季页与侧栏「当前活动」帖子。
+// 赛季页为服务端渲染（SSR），匿名 curl 即可抓取；侧栏接口需登录态，因此当前活动帖用官方帖子 URL 校验有效期。
+const LUMI_BASE = 'https://lumi.66rpg.com';
+const LUMI_ACTIVITY_POSTS = [
+  '5055f8bk4kcg', // 6 万推广额度｜独家作品推广扶持计划（2026-12-25 ~ 2027-02-15）
+];
+function lumiPlainText(html) {
+  return String(html || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+function lumiDate(y, m, d) {
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+function lumiRec(o) {
+  const type = o.type || '内容创作';
+  return {
+    id: o.id,
+    title: o.title,
+    vendor: '幻光文游（橙光 Lumi）',
+    type,
+    score: 4,
+    difficulty: 2,
+    difficultyNote: o.difficultyNote || '线上创作/投稿',
+    reward: o.reward,
+    rewardDetail: null,
+    rewardTypes: ['奖金'],
+    format: '线上',
+    participation: o.participation,
+    winningCriteria: null,
+    timelineNotes: null,
+    startAt: o.startAt || null,
+    endAt: o.endAt ? `${o.endAt}T23:59:59+08:00` : null,
+    deadline_date: o.endAt || null,
+    region: '中国',
+    officialStatus: '官方确认',
+    url: o.url,
+    source: '幻光文游官网',
+    estimatedEffort: null,
+    suggestion: o.suggestion || '值得参加',
+    discoveredAt: null,
+    slug: null,
+    image: IMG_BY_TYPE[type] || IMG_BY_TYPE['其他'],
+    firstSeen: null,
+  };
+}
+function getLumiActivities() {
+  const out = [];
+  const today = todayCN();
+  // 1) 赛季创作大赛：s1..s8 逐个探测，直到出现「页面未找到」
+  for (let i = 1; i <= 8; i++) {
+    const sid = 's' + i;
+    const url = `${LUMI_BASE}/season/${sid}`;
+    const html = fetchText(url);
+    if (!html || /页面未找到/.test(html)) break;
+    const title = (html.match(/<title>([^<]*)<\/title>/) || [])[1] || '';
+    if (!/创作大赛/.test(title)) break;
+    const desc = (html.match(/<meta\s+name="description"\s+content="([^"]*)"/) || [])[1] || '';
+    const dm = desc.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日[^\d]{0,12}(\d{1,2})\s*日/);
+    if (!dm) continue;
+    const y = +dm[1], mo = +dm[2], d = +dm[3], endD = +dm[4];
+    const start = lumiDate(y, mo, d), end = lumiDate(y, mo, endD);
+    if (end < today) continue; // 已结束赛季自动退出
+    const text = lumiPlainText(html);
+    const pool = text.match(/总计\s*([\d.]+)\s*万\s*元奖金池/);
+    const reward = pool ? `现金奖池 ${pool[1]} 万元，含点赞瓜分与金银铜大奖` : '现金奖池与赛季荣誉，具体规则见活动页';
+    const intro = desc.replace(/查看活动规则.*$/, '').trim();
+    out.push(lumiRec({
+      id: 'lumi_season_' + sid,
+      title: title.split(' - ')[0].trim(),
+      type: '内容创作',
+      reward,
+      participation: intro || `在幻光文游发布原创文游作品并报名 ${sid.toUpperCase()} 赛季，通过审核即可参与奖池瓜分与评奖。`,
+      startAt: start,
+      endAt: end,
+      url,
+      suggestion: start > today ? '先关注' : '值得参加',
+    }));
+  }
+  // 2) 侧栏「当前活动」帖子：核对正文起止日期，过期自动剔除
+  for (const pid of LUMI_ACTIVITY_POSTS) {
+    const url = `${LUMI_BASE}/discover/${pid}`;
+    const html = fetchText(url);
+    if (!html) continue;
+    const title = ((html.match(/<title>([^<]*)<\/title>/) || [])[1] || '').split(' - ')[0].trim();
+    if (!title || /页面未找到/.test(title)) continue;
+    const text = lumiPlainText(html);
+    const dm = text.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*[-–—]\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/);
+    if (!dm) continue;
+    const start = lumiDate(+dm[1], +dm[2], +dm[3]);
+    const end = lumiDate(+dm[4], +dm[5], +dm[6]);
+    if (end < today) continue;
+    const amount = (text.match(/(\d[\d.]*\s*万)\s*元?\s*(?:推广额度|推广)/) || [])[1];
+    const reward = amount ? `${amount.replace(/\s+/g, '')}元推广额度报销，单人基础 200 元起` : '推广费用报销扶持，详见活动页';
+    const intro = /推广扶持/.test(title)
+      ? '幻光文游独家作品在自媒体投放推广后，凭订单申请报销；作品需达 L2 及以上，先联系版主确认再下单。'
+      : text.slice(0, 120);
+    out.push(lumiRec({
+      id: 'lumi_post_' + pid,
+      title,
+      type: '权益福利',
+      reward,
+      participation: intro,
+      startAt: start,
+      endAt: end,
+      url,
+      suggestion: start > today ? '先关注' : '值得参加',
+    }));
+  }
+  return out;
+}
+
 function mapWagRecord(it) {
   let title = String(it.title || '').trim();
   for (const [en, zh] of Object.entries(WAG_TITLE_ZH)) {
@@ -538,6 +656,16 @@ function main() {
     console.warn('⚠ 星匣/神游官网活动接口拉取失败，本轮不更新该源');
   }
 
+  // 源5（Lumi 幻光文游官网，失败不致命）
+  let mappedLumi = null;
+  const rawLumi = getLumiActivities();
+  if (rawLumi && rawLumi.length) {
+    mappedLumi = rawLumi;
+    console.log(`✓ 幻光文游官网拉取成功：${mappedLumi.length} 条未结束活动`);
+  } else {
+    console.warn('⚠ 幻光文游官网活动页拉取失败，本轮不更新该源');
+  }
+
   // 合并去重
   const base = mergeActivities(mappedJB, mappedLuc);
   let result = base.result;
@@ -554,7 +682,13 @@ function main() {
     result = s.result; dropped += s.dropped; kept += s.kept;
     syKept = s.kept; syDropped = s.dropped;
   }
-  console.log(`✓ 合并：JS-banana ${mappedJB.length} + LucianaiB 新纳入 ${base.kept}（去重 ${base.dropped}）` + (mappedWag ? ` + WaytoAGI 新纳入 ${wagKept}（去重 ${wagDropped}）` : '') + (mappedSy ? ` + 星匣官网 新纳入 ${syKept}（去重 ${syDropped}）` : '') + ` = 共 ${result.length}`);
+  let lumiKept = 0, lumiDropped = 0;
+  if (mappedLumi) {
+    const l = mergeActivities(result, mappedLumi);
+    result = l.result; dropped += l.dropped; kept += l.kept;
+    lumiKept = l.kept; lumiDropped = l.dropped;
+  }
+  console.log(`✓ 合并：JS-banana ${mappedJB.length} + LucianaiB 新纳入 ${base.kept}（去重 ${base.dropped}）` + (mappedWag ? ` + WaytoAGI 新纳入 ${wagKept}（去重 ${wagDropped}）` : '') + (mappedSy ? ` + 星匣官网 新纳入 ${syKept}（去重 ${syDropped}）` : '') + (mappedLumi ? ` + 幻光文游官网 新纳入 ${lumiKept}（去重 ${lumiDropped}）` : '') + ` = 共 ${result.length}`);
 
   // 安全阈值（以 JS-banana 为主源）
   let currentCount = 0;
@@ -594,7 +728,7 @@ function main() {
       if (MANUAL_BLOCKLIST_IDS.includes(a.id) || MANUAL_BLOCKLIST_TITLES.includes(a.title)) return false;
       const s = a.source || '';
       // 自动源（每轮重拉），不可当作手工补录保留，否则会逐日堆积
-      if (s === 'waytoagi' || s === '星匣官网') return false;
+      if (s === 'waytoagi' || s === '星匣官网' || s === '幻光文游官网') return false;
       return s !== 'lucianaib' && !s.startsWith(REPO.split('/')[1]) && !['Devpost','天池','DoraHacks','CompeteHub','lablab.ai','AgentDeadlines','HuggingFace','V2EX','Twitter','官网'].includes(s);
     })
     .filter(a => a.id && !result.some(r => r.id === a.id)); // 与双源去重（按 id）
@@ -624,7 +758,7 @@ function main() {
     site_name: 'AI 活动雷达',
     tagline: '在时间截止前找到 AI 机会',
     updated_at: new Date().toISOString(),
-    source: `${REPO} (airadar.laifuyou.com) + LucianaiB 飞书表「AI 活动推荐」+ events.waytoagi.com + 星匣/神游官网 四源合并` + (manualRecords.length ? ` + 手工补录 ${manualRecords.length} 条` : ''),
+    source: `${REPO} (airadar.laifuyou.com) + LucianaiB 飞书表「AI 活动推荐」+ events.waytoagi.com + 星匣/神游官网 + 幻光文游（Lumi）官网 五源合并` + (manualRecords.length ? ` + 手工补录 ${manualRecords.length} 条` : ''),
     activities: merged,
   };
 
@@ -657,7 +791,7 @@ function main() {
   console.log('类型分布：', JSON.stringify(byType));
   console.log('来源分布：', JSON.stringify(bySrc));
 
-  const msg = `chore(sync): 四源同步 JS-banana(${mappedJB.length}) + LucianaiB(${base.kept},去重${base.dropped}) + WaytoAGI(${wagKept}${wagFallback ? `,兜底${wagFallback}` : ''},去重${wagDropped}) + 星匣官网(${syKept},去重${syDropped}) — 共${merged.length}条（含手工${manualRecords.length}，新增${added} 移除${removed}），活跃约${active}`;
+  const msg = `chore(sync): 五源同步 JS-banana(${mappedJB.length}) + LucianaiB(${base.kept},去重${base.dropped}) + WaytoAGI(${wagKept}${wagFallback ? `,兜底${wagFallback}` : ''},去重${wagDropped}) + 星匣官网(${syKept},去重${syDropped}) + 幻光文游官网(${lumiKept},去重${lumiDropped}) — 共${merged.length}条（含手工${manualRecords.length}，新增${added} 移除${removed}），活跃约${active}`;
   try {
     fs.writeFileSync(MSG_FILE, msg, 'utf8');
     execSync(`git -C ${JSON.stringify(PROJECT_DIR)} add data.json`, { stdio: 'ignore' });
