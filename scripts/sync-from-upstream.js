@@ -16,7 +16,8 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
-const PROJECT_DIR = '/Users/hope/Desktop/活动雷达/ai-activity-radar';
+// 项目根目录按脚本位置动态推导（scripts/ 的上一级），避免仓库移动/改名后路径失效
+const PROJECT_DIR = path.resolve(__dirname, '..');
 const OUT_REAL = path.join(PROJECT_DIR, 'data.json');
 const DRY = process.argv.includes('--dry-run');
 const OUT = DRY ? '/tmp/data_merged_dry.json' : OUT_REAL;
@@ -36,7 +37,7 @@ const JB_BLOCKLIST_TITLES = ['外滩大会 - 黑客松2026 · AI Coding大赛'];
 // LucianaiB 源黑名单（已下架 / 用户要求剔除，飞书源状态未更新时强制跳过）
 const LUC_BLOCKLIST_IDS = ['recvu9WTrZHBEM', 'luc_recvsP0ON1KFbi', 'luc_recvtkjt2XuJfK'];
 const LUC_BLOCKLIST_TITLES = ['SkillHub 线上挑战赛', '飞书 AI 绝活大会', '智见价值：寻找100位财报价值捕手'];
-// LucianaiB 记录人工备注覆盖（飞书表无写权限，人工核实的信息在此维护，同步时覆盖 rewardDetail）
+// LucianaiB 记录人工备注覆盖（飞书表无写权限，人工核实的信息在此维护，同步时覆盖清洗后的备注）
 const LUC_NOTE_OVERRIDES = {
   'recvvgtJXLOl4u': '⚠️ 参赛门槛：需公司/企业资格。腾讯云 WorkBuddy 平台需企业实名认证后方可使用，个人身份无法直接参与本活动。',
   'recvvguoAzGeHz': '✅ 适合小白：主题A零基础入门向，新手手把手教程即可参赛。💰 人人可得60元：前300篇合格文章每篇20元京东卡、单人最多3篇（20×3=60），需CSDN首发≥800字、阅读量200+、质量分80+；人气激励（200/150/50元）可叠加。活动9/14-10/18。',
@@ -80,6 +81,36 @@ function inferType(title) {
   if (/挑战赛|开发挑战|应用开发|智能体开发/.test(t)) return '开发挑战';
   if (/大赛|竞赛|比赛|赛事|榜单/.test(t)) return 'AI竞赛';
   return '其他';
+}
+
+// 活动一句话中文简介（按类型给出保守、不虚构细节的说明，用于飞书源无有效中文备注时）
+const TYPE_INTRO_ZH = {
+  '黑客松': '限时组队开发 AI 作品的黑客松活动',
+  '开发挑战': '面向开发者的 AI 技术挑战活动',
+  'AI竞赛': '围绕 AI 主题展开的竞赛与评比活动',
+  '内容创作': '围绕 AI 主题征集文章、视频等原创内容的活动',
+  '开发激励': '面向开发者的 AI 开发激励计划',
+  '权益福利': '面向用户开放的 AI 权益或福利领取活动',
+  '内测资格': '产品内测与体验官招募活动',
+  '社区活动': 'AI 主题社区交流或分享活动',
+  '其他': 'AI 相关活动',
+};
+function briefChineseIntro(type) {
+  return `${TYPE_INTRO_ZH[type] || TYPE_INTRO_ZH['其他']}，具体规则见活动页`;
+}
+
+// 清洗备注中的链接：剔除 Markdown 链接与裸 URL，只保留可读中文说明；
+// 飞书「参考及注意事项」列常堆满参考文章/视频链接，不能原样进入页面。
+function stripLinks(s) {
+  if (!s) return '';
+  let t = String(s);
+  t = t.replace(/\[([^\]]*)\]\(([^)]+)\)/g, (m, label) => /https?:\/\//i.test(label) ? '' : label);
+  t = t.replace(/\b(?:https?:\/\/|www\.)[^\s<>()\[\]，。；、）】]+/gi, '');
+  t = t.replace(/(?:原活动页|详情|参考|文章|视频|链接|地址|原文|活动页|示例|作品|教程|资料|来源)\s*[:：]/g, ' ');
+  t = t.replace(/[\[\]()（）]+/g, ' ');
+  t = t.replace(/\s+/g, ' ').trim();
+  t = t.replace(/^[\s，,、;；:：·\-—]+|[\s，,、;；:：·\-—]+$/g, '');
+  return t;
 }
 
 // 链接域名 → 友好厂商名（仅用于 LucianaiB 薄字段补全）
@@ -223,7 +254,9 @@ function mapLucRecord(r) {
   const title = (r['活动标题'] || '').replace(/\n/g, '').trim();
   let url = extractUrl(r['活动链接']);
   if (!url) url = extractUrl(r['参考及注意事项']); // 部分记录链接写在备注里
-  const notes = (r['参考及注意事项'] || '') ? String(r['参考及注意事项']).replace(/\n/g, '').trim() : null;
+  const rawNotes = LUC_NOTE_OVERRIDES[r.record_id] || stripLinks(r['参考及注意事项']);
+  const notes = rawNotes && rawNotes.length >= 4 ? rawNotes.slice(0, 120) : null;
+  const type = inferType(title);
   // 页面 SUG_CLASS 只认中文枚举，这里必须直接写中文，不能留下英文 key
   const suggestion = (status === '进行中' || status === '长期') ? '值得参加'
     : (status === '待参加' || status === '等待结果') ? '先关注' : null;
@@ -231,15 +264,15 @@ function mapLucRecord(r) {
     id: 'luc_' + (r.record_id || title),
     title,
     vendor: deriveVendor(url),
-    type: inferType(title),
+    type,
     score: 0,
     difficulty: null,
     difficultyNote: null,
     reward: '',
-    rewardDetail: LUC_NOTE_OVERRIDES[r.record_id] || notes,
+    rewardDetail: null, // 飞书备注含大量参考链接，清洗后作为中文简介放进 participation，不再塞进奖励框
     rewardTypes: [],
     format: null,
-    participation: null,
+    participation: notes || briefChineseIntro(type),
     winningCriteria: null,
     timelineNotes: null,
     startAt: r['开始日期'] || null,
