@@ -119,7 +119,7 @@ function rewardVal(a){
 function matches(a){
   if(state.search){
     const q = state.search.toLowerCase();
-    if(!(`${a.title} ${a.vendor} ${a.reward} ${a.rewardDetail||''} ${a.type} ${a.region} ${a.officialStatus||''} ${a.suggestion||''}`).toLowerCase().includes(q)) return false;
+    if(!(`${a.title} ${a.vendor} ${a.reward} ${a.rewardDetail||''} ${a.participation||''} ${a.type} ${a.region} ${a.officialStatus||''} ${a.suggestion||''}`).toLowerCase().includes(q)) return false;
   }
   if(state.type !== 'all' && a.type !== state.type) return false;
   if(state.region !== 'all' && a.region !== state.region) return false;

@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * sync-from-upstream.js  (双源版)
- * 自动同步两类上游到本项目 data.json：
+ * sync-from-upstream.js  (四源版)
+ * 自动同步四类上游到本项目 data.json：
  *   源1：JS-banana/ai-opportunity-radar 的公开 snapshot.json（airadar.laifuyou.com 同源，字段完整）
  *   源2：LucianaiB 飞书多维表格「AI 活动推荐」(宋欣个人策展，字段较薄：标题/链接/状态/起止/备注)
- * 两源按「归一化标题 / 链接 / 包含关系」去重，冲突时优先保留字段更完整的 JS-banana。
+ *   源3：events.waytoagi.com 社区活动 API
+ *   源4：星匣 / 神游（网易大神旗下小游戏平台）官网进行中活动 API
+ * 各源按「归一化标题 / 链接 / 包含关系」去重，冲突时优先保留字段更完整的 JS-banana。
  *
  * 流程：拉取两源 → 映射为中文 activity → 合并去重 → 安全阈值校验 →
  *       写 data.json（无变化则跳过）→ git 提交并推送（GitHub Pages 生效）。
@@ -37,6 +39,9 @@ const JB_BLOCKLIST_TITLES = ['外滩大会 - 黑客松2026 · AI Coding大赛'];
 // LucianaiB 源黑名单（已下架 / 用户要求剔除，飞书源状态未更新时强制跳过）
 const LUC_BLOCKLIST_IDS = ['recvu9WTrZHBEM', 'luc_recvsP0ON1KFbi', 'luc_recvtkjt2XuJfK'];
 const LUC_BLOCKLIST_TITLES = ['SkillHub 线上挑战赛', '飞书 AI 绝活大会', '智见价值：寻找100位财报价值捕手'];
+// 手工补录黑名单（官网已接入自动源 / 活动已结束，不再保留旧手工记录）
+const MANUAL_BLOCKLIST_IDS = ['starletter-gamejam-0907', 'watcha-63'];
+const MANUAL_BLOCKLIST_TITLES = ['星匣的 GameJam 0907', '星匣AI游戏创作 热浪来袭！星匣夏季赛'];
 // LucianaiB 记录人工备注覆盖（飞书表无写权限，人工核实的信息在此维护，同步时覆盖清洗后的备注）
 const LUC_NOTE_OVERRIDES = {
   'recvvgtJXLOl4u': '⚠️ 参赛门槛：需公司/企业资格。腾讯云 WorkBuddy 平台需企业实名认证后方可使用，个人身份无法直接参与本活动。',
@@ -320,6 +325,70 @@ function todayCN() {
 const WAG_REGMODE_ZH = { external: '站外链接报名', external_mp: '公众号报名', station: '站内报名', display_only: '仅展示，无需报名' };
 // 英文品牌补中文：否则中文搜索检索不到（页面按标题/厂商全文匹配）
 const WAG_TITLE_ZH = { 'Anker': '安克创新 Anker' };
+// —— 源4：星匣 / 神游（网易大神旗下独立小游戏平台）官网活动接口 ——
+// 官网活动页 https://game.virtualoverapp.com/home 的数据来源，仅取 activityStatus=ongoing
+const SY_API = 'https://game.virtualoverapp.com/api/activity/ongoing';
+function toCNISO(ms) {
+  if (!ms) return null;
+  return new Date(Number(ms) + 8 * 3600000).toISOString().replace(/\.\d{3}Z$/, '+08:00');
+}
+function getShenyouActivities() {
+  const raw = fetchText(SY_API);
+  if (!raw) return null;
+  try {
+    const j = JSON.parse(raw);
+    return Array.isArray(j.data) ? j.data : null;
+  } catch (e) { return null; }
+}
+function syIntro(name) {
+  if (/主题瓜分池/.test(name)) return '按本期主题创作并提交小游戏，发布时勾选参与即可瓜分现金奖池。';
+  if (/一起玩|社交裂变/.test(name)) return '接入社交裂变 SDK 创作可邀请好友同玩的新作品，发布时勾选参与活动，可参与创作瓜分池与推广榜单。';
+  return '在星匣（神游）平台按活动页要求创作或投稿，勾选参与本活动，具体规则见活动页。';
+}
+function syRewardFromDetail(url) {
+  const html = fetchText(url);
+  if (!html) return '现金奖池与平台曝光扶持，具体规则见活动页';
+  const text = String(html).replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+  const money = [...new Set((text.match(/\d[\d,]*\s*元/g) || []).map(s => s.replace(/\s+/g, '')))].slice(0, 4);
+  return money.length ? `现金奖励含 ${money.join(' / ')} 等档位，具体规则见活动页` : '现金奖池与平台曝光扶持，具体规则见活动页';
+}
+function mapShenyouRecord(it) {
+  const name = String(it.name || '').trim();
+  const url = it.activityUrl || '';
+  const endISO = toCNISO(it.endTime);
+  const isJam = /GameJam|黑客松|Hackathon/i.test(name);
+  const type = isJam ? '黑客松' : '开发激励';
+  return {
+    id: 'sy_' + it.activityId,
+    title: name,
+    vendor: '星匣（神游）',
+    type,
+    score: 4,
+    difficulty: 2,
+    difficultyNote: '线上创作/投稿',
+    reward: syRewardFromDetail(url),
+    rewardDetail: null,
+    rewardTypes: ['奖金'],
+    format: '线上',
+    participation: syIntro(name),
+    winningCriteria: null,
+    timelineNotes: null,
+    startAt: toCNISO(it.startTime),
+    endAt: endISO,
+    deadline_date: endISO ? endISO.slice(0, 10) : null,
+    region: '中国',
+    officialStatus: '官方确认',
+    url,
+    source: '星匣官网',
+    estimatedEffort: null,
+    suggestion: '值得参加',
+    discoveredAt: null,
+    slug: null,
+    image: IMG_BY_TYPE[type] || IMG_BY_TYPE['其他'],
+    firstSeen: null,
+  };
+}
+
 function mapWagRecord(it) {
   let title = String(it.title || '').trim();
   for (const [en, zh] of Object.entries(WAG_TITLE_ZH)) {
@@ -456,6 +525,19 @@ function main() {
     console.warn(`⚠ WaytoAGI Events 拉取失败或条数过少（${rawWag ? rawWag.length : 'null'}），本轮不以此更新该源`);
   }
 
+  // 源4（星匣/神游官网，失败不致命）
+  let mappedSy = null;
+  const rawSy = getShenyouActivities();
+  if (rawSy && rawSy.length) {
+    const nowMs = Date.now();
+    mappedSy = rawSy
+      .filter(e => e.activityStatus === 'ongoing' && (!e.endTime || Number(e.endTime) >= nowMs))
+      .map(mapShenyouRecord);
+    console.log(`✓ 星匣/神游官网拉取成功：${rawSy.length} 条，进行中 ${mappedSy.length} 条`);
+  } else {
+    console.warn('⚠ 星匣/神游官网活动接口拉取失败，本轮不更新该源');
+  }
+
   // 合并去重
   const base = mergeActivities(mappedJB, mappedLuc);
   let result = base.result;
@@ -466,7 +548,13 @@ function main() {
     result = w.result; dropped += w.dropped; kept += w.kept;
     wagKept = w.kept; wagDropped = w.dropped;
   }
-  console.log(`✓ 合并：JS-banana ${mappedJB.length} + LucianaiB 新纳入 ${base.kept}（去重 ${base.dropped}）` + (mappedWag ? ` + WaytoAGI 新纳入 ${wagKept}（去重 ${wagDropped}）` : '') + ` = 共 ${result.length}`);
+  let syKept = 0, syDropped = 0;
+  if (mappedSy) {
+    const s = mergeActivities(result, mappedSy);
+    result = s.result; dropped += s.dropped; kept += s.kept;
+    syKept = s.kept; syDropped = s.dropped;
+  }
+  console.log(`✓ 合并：JS-banana ${mappedJB.length} + LucianaiB 新纳入 ${base.kept}（去重 ${base.dropped}）` + (mappedWag ? ` + WaytoAGI 新纳入 ${wagKept}（去重 ${wagDropped}）` : '') + (mappedSy ? ` + 星匣官网 新纳入 ${syKept}（去重 ${syDropped}）` : '') + ` = 共 ${result.length}`);
 
   // 安全阈值（以 JS-banana 为主源）
   let currentCount = 0;
@@ -486,22 +574,27 @@ function main() {
     wagFallback = prevWag.length;
     console.log(`ℹ 保留上一轮 WaytoAGI 记录 ${prevWag.length} 条`);
   }
-  const minCount = currentCount ? Math.ceil(currentCount * 0.5) : 50;
+  // 安全阈值以主源 JS-banana 自身的历史重叠数为准：其它源增长后若仍按总记录数 50%，
+  // 会出现 168 < ceil(349*0.5)=175 而误中止。主源低于历史半数才视为上游异常。
+  const jbIds = new Set(mappedJB.map(a => a.id));
+  const prevJbCount = existing ? (existing.activities || []).filter(a => jbIds.has(a.id)).length : 0;
+  const minCount = prevJbCount ? Math.ceil(prevJbCount * 0.5) : (currentCount ? Math.ceil(currentCount * 0.5) : 50);
   if (mappedJB.length < minCount) {
-    console.error(`✗ 上游记录数 ${mappedJB.length} 低于安全阈值 ${minCount}（现有 ${currentCount}），中止以免误覆盖`);
+    console.error(`✗ 上游记录数 ${mappedJB.length} 低于安全阈值 ${minCount}（主源历史 ${prevJbCount} / 现有总数 ${currentCount}），中止以免误覆盖`);
     process.exit(3);
   }
 
-  // 保留手工补录（非双源来源）：source 不属于 lucianaib / 上游映射产生的记录
-  // 这些是人工补录的（观猹/抖音/本地扩充等），双源同步不应冲掉它们
+  // 保留手工补录（非自动源来源）：source 不属于 lucianaib / 上游映射产生的记录
+  // 这些是人工补录的（观猹/抖音/本地扩充等），同步不应冲掉它们
   const manualRecords = (existing && existing.activities ? existing.activities : [])
     .filter(a => {
       // 黑名单优先：即使之前被误标为手工补录，也强制剔除
       if (JB_BLOCKLIST_IDS.includes(a.id) || JB_BLOCKLIST_TITLES.includes(a.title)) return false;
       if (LUC_BLOCKLIST_IDS.includes(a.id) || LUC_BLOCKLIST_TITLES.includes(a.title)) return false;
+      if (MANUAL_BLOCKLIST_IDS.includes(a.id) || MANUAL_BLOCKLIST_TITLES.includes(a.title)) return false;
       const s = a.source || '';
-      // waytoagi 是自动源（每轮重拉），不可当作手工补录保留，否则会逐日堆积
-      if (s === 'waytoagi') return false;
+      // 自动源（每轮重拉），不可当作手工补录保留，否则会逐日堆积
+      if (s === 'waytoagi' || s === '星匣官网') return false;
       return s !== 'lucianaib' && !s.startsWith(REPO.split('/')[1]) && !['Devpost','天池','DoraHacks','CompeteHub','lablab.ai','AgentDeadlines','HuggingFace','V2EX','Twitter','官网'].includes(s);
     })
     .filter(a => a.id && !result.some(r => r.id === a.id)); // 与双源去重（按 id）
@@ -531,7 +624,7 @@ function main() {
     site_name: 'AI 活动雷达',
     tagline: '在时间截止前找到 AI 机会',
     updated_at: new Date().toISOString(),
-    source: `${REPO} (airadar.laifuyou.com) + LucianaiB 飞书表「AI 活动推荐」+ events.waytoagi.com 三源合并` + (manualRecords.length ? ` + 手工补录 ${manualRecords.length} 条` : ''),
+    source: `${REPO} (airadar.laifuyou.com) + LucianaiB 飞书表「AI 活动推荐」+ events.waytoagi.com + 星匣/神游官网 四源合并` + (manualRecords.length ? ` + 手工补录 ${manualRecords.length} 条` : ''),
     activities: merged,
   };
 
@@ -564,7 +657,7 @@ function main() {
   console.log('类型分布：', JSON.stringify(byType));
   console.log('来源分布：', JSON.stringify(bySrc));
 
-  const msg = `chore(sync): 三源同步 JS-banana(${mappedJB.length}) + LucianaiB(${base.kept},去重${base.dropped}) + WaytoAGI(${wagKept}${wagFallback ? `,兜底${wagFallback}` : ''},去重${wagDropped}) — 共${merged.length}条（含手工${manualRecords.length}，新增${added} 移除${removed}），活跃约${active}`;
+  const msg = `chore(sync): 四源同步 JS-banana(${mappedJB.length}) + LucianaiB(${base.kept},去重${base.dropped}) + WaytoAGI(${wagKept}${wagFallback ? `,兜底${wagFallback}` : ''},去重${wagDropped}) + 星匣官网(${syKept},去重${syDropped}) — 共${merged.length}条（含手工${manualRecords.length}，新增${added} 移除${removed}），活跃约${active}`;
   try {
     fs.writeFileSync(MSG_FILE, msg, 'utf8');
     execSync(`git -C ${JSON.stringify(PROJECT_DIR)} add data.json`, { stdio: 'ignore' });
