@@ -309,7 +309,9 @@ async function init(){
     const res = await fetch('data.json', {cache:'no-store'});
     const data = await res.json();
     ALL = data.activities || [];
-    document.getElementById('updatedAt').textContent = (data.updated_at||'').slice(0,10);
+    document.getElementById('updatedAt').textContent = data.updated_at
+      ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(data.updated_at))
+      : '';
   }catch(e){
     document.getElementById('grid').innerHTML = '<div class="empty-state">数据加载失败，请检查 data.json</div>';
     return;
