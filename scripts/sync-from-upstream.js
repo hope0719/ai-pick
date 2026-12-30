@@ -757,6 +757,11 @@ function main() {
   const data = {
     site_name: 'AI 活动雷达',
     tagline: '在时间截止前找到 AI 机会',
+    // 开放数据署名许可：引用/转载须署名并附主站链接（仿 isaifree 的「引用即外链」口径）
+    site_url: 'https://token-fbi.com/ai-pick/',
+    license: 'CC BY 4.0',
+    license_url: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'AI 活动雷达（https://token-fbi.com/ai-pick/）',
     updated_at: new Date().toISOString(),
     source: `${REPO} (airadar.laifuyou.com) + LucianaiB 飞书表「AI 活动推荐」+ events.waytoagi.com + 星匣/神游官网 + 幻光文游（Lumi）官网 五源合并` + (manualRecords.length ? ` + 手工补录 ${manualRecords.length} 条` : ''),
     activities: merged,
